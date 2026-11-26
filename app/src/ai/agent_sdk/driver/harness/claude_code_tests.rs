@@ -10,10 +10,13 @@ use warp_cli::{OZ_HARNESS_ENV, OZ_PARENT_RUN_ID_ENV, OZ_RUN_ID_ENV};
 
 use super::*;
 use crate::ai::agent_events::{AgentMessageEventMetadata, MessageHydrator};
-use crate::ai::agent_sdk::driver::harness::claude_transcript::encode_cwd;
 use crate::ai::agent_sdk::driver::OZ_MESSAGE_LISTENER_MANAGED_EXTERNALLY_ENV;
-use crate::server::server_api::ai::{AIClient, MockAIClient, ReadAgentMessageResponse};
+use crate::ai::agent_sdk::driver::harness::claude_transcript::{
+    encode_cwd, read_envelope_with_diagnostics, write_session_index_entry,
+};
+use crate::ai::agent_sdk::test_support::EnvVarGuard;
 use crate::server::server_api::ServerApiProvider;
+use crate::server::server_api::ai::{AIClient, MockAIClient, ReadAgentMessageResponse};
 
 fn sample_parent_bridge_message(
     sequence: i64,
@@ -56,7 +59,15 @@ fn write_surfaced_parent_bridge_message(state_dir: &Path, record: &MessageBridge
 #[test]
 fn claude_command_uses_session_id_when_not_resuming() {
     let uuid = Uuid::new_v4();
-    let cmd = claude_command("claude", &uuid, "/tmp/prompt.txt", None, None, false);
+    let cmd = claude_command(
+        "claude",
+        &uuid,
+        "/tmp/prompt.txt",
+        None,
+        None,
+        false,
+        ShellType::Bash,
+    );
     assert!(
         cmd.contains(&format!("--session-id {uuid}")),
         "expected --session-id flag in non-resume command, got: {cmd}"
@@ -70,7 +81,15 @@ fn claude_command_uses_session_id_when_not_resuming() {
 #[test]
 fn claude_command_uses_resume_flag_when_resuming() {
     let uuid = Uuid::new_v4();
-    let cmd = claude_command("claude", &uuid, "/tmp/prompt.txt", None, None, true);
+    let cmd = claude_command(
+        "claude",
+        &uuid,
+        "/tmp/prompt.txt",
+        None,
+        None,
+        true,
+        ShellType::Bash,
+    );
     assert!(
         cmd.contains(&format!("--resume {uuid}")),
         "expected --resume flag in resume command, got: {cmd}"
@@ -91,6 +110,7 @@ fn claude_command_pipes_prompt_path() {
         None,
         None,
         true,
+        ShellType::Bash,
     );
     assert!(
         cmd.contains("< '/tmp/prompt with spaces.txt'"),
@@ -100,6 +120,57 @@ fn claude_command_pipes_prompt_path() {
         cmd.contains("--dangerously-skip-permissions"),
         "expected --dangerously-skip-permissions, got: {cmd}"
     );
+}
+
+#[test]
+fn claude_command_uses_powershell_prompt_pipeline() {
+    let uuid = Uuid::new_v4();
+    for resuming in [false, true] {
+        let cmd = claude_command(
+            "claude",
+            &uuid,
+            r"C:\Users\O'Brien\[工作]\prompt.txt",
+            Some(r"C:\O'Brien\system prompt.txt"),
+            Some(r"C:\O'Brien\mcp config.json"),
+            resuming,
+            ShellType::PowerShell,
+        );
+        let flag = if resuming { "--resume" } else { "--session-id" };
+        assert_eq!(
+            cmd,
+            format!(
+                "& {{ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+                 Get-Content -LiteralPath 'C:\\Users\\O''Brien\\[工作]\\prompt.txt' \
+                 -Raw -Encoding UTF8 | claude {flag} {uuid} --dangerously-skip-permissions \
+                 --append-system-prompt-file 'C:\\O''Brien\\system prompt.txt' \
+                 --mcp-config 'C:\\O''Brien\\mcp config.json' }}"
+            )
+        );
+    }
+}
+
+#[test]
+fn claude_command_quotes_prompt_paths_for_posix_shells() {
+    let uuid = Uuid::new_v4();
+    for (shell, prompt) in [
+        (ShellType::Bash, r#"'/tmp/a'"'"'b/prompt.txt'"#),
+        (ShellType::Zsh, r#"'/tmp/a'"'"'b/prompt.txt'"#),
+        (ShellType::Fish, r"'/tmp/a\'b/prompt.txt'"),
+    ] {
+        let cmd = claude_command(
+            "claude",
+            &uuid,
+            "/tmp/a'b/prompt.txt",
+            None,
+            None,
+            false,
+            shell,
+        );
+        assert_eq!(
+            cmd,
+            format!("claude --session-id {uuid} --dangerously-skip-permissions < {prompt}")
+        );
+    }
 }
 
 #[test]
@@ -189,31 +260,36 @@ fn serialize_claude_mcp_config_cli_server_omits_cwd_when_none() {
 }
 
 #[test]
-fn serialize_claude_mcp_config_sse_server() {
+fn serialize_claude_mcp_config_preserves_factory_mcp_auth() {
     let servers = HashMap::from([(
-        "remote".to_string(),
+        "warp-factory".to_string(),
         JSONMCPServer {
             transport_type: JSONTransportType::SSEServer {
-                url: "https://mcp.example.com".to_string(),
-                headers: HashMap::from([("Authorization".to_string(), "Bearer tok".to_string())]),
+                url: "https://app.warp.dev/api/v1/mcp/factory".to_string(),
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer wk-test-key".to_string(),
+                )]),
             },
         },
     )]);
     let json = serialize_claude_mcp_config(&servers).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let server = &parsed["mcpServers"]["remote"];
+    let server = &parsed["mcpServers"]["warp-factory"];
     assert_eq!(server["type"], "http");
-    assert_eq!(server["url"], "https://mcp.example.com");
-    assert_eq!(server["headers"]["Authorization"], "Bearer tok");
+    assert_eq!(server["url"], "https://app.warp.dev/api/v1/mcp/factory");
+    assert_eq!(server["headers"]["Authorization"], "Bearer wk-test-key");
 }
 
 #[test]
 #[serial_test::serial]
 fn parent_bridge_root_prefers_environment_override() {
     let tmp = TempDir::new().unwrap();
-    std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path());
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path()) };
     let root = parent_bridge_root().unwrap();
-    std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV) };
 
     assert_eq!(root, tmp.path());
 }
@@ -261,7 +337,8 @@ async fn parent_bridge_event_cursor_round_trips() {
 #[serial_test::serial]
 fn message_bridge_cleanup_preserves_state_for_wakeable_runs() {
     let tmp = TempDir::new().unwrap();
-    std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path());
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path()) };
 
     let session_id = Uuid::new_v4();
     let bridge = MessageBridge::new("run-123".to_string(), session_id).unwrap();
@@ -274,7 +351,8 @@ fn message_bridge_cleanup_preserves_state_for_wakeable_runs() {
     bridge
         .cleanup(MessageBridgeCleanupDisposition::PreserveState)
         .unwrap();
-    std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV) };
 
     assert!(state_dir.exists());
     assert!(parent_bridge_staged_message_path(&state_dir, 42, "msg-123").exists());
@@ -285,7 +363,8 @@ fn message_bridge_cleanup_preserves_state_for_wakeable_runs() {
 #[serial_test::serial]
 fn message_bridge_cleanup_removes_state_for_non_wakeable_runs() {
     let tmp = TempDir::new().unwrap();
-    std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path());
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, tmp.path()) };
 
     let session_id = Uuid::new_v4();
     let bridge = MessageBridge::new("run-123".to_string(), session_id).unwrap();
@@ -301,7 +380,8 @@ fn message_bridge_cleanup_removes_state_for_non_wakeable_runs() {
     bridge
         .cleanup(MessageBridgeCleanupDisposition::RemoveState)
         .unwrap();
-    std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV) };
 
     assert!(!state_dir.exists());
 }
@@ -671,34 +751,35 @@ fn prepare_claude_config_none_suffix_preserves_existing_responses() {
 #[serial_test::serial]
 fn prepare_claude_environment_config_without_config_dir_uses_home_global_config() {
     let home_dir = TempDir::new().unwrap();
-    let old_home = std::env::var_os("HOME");
-    let old_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-    std::env::set_var("HOME", home_dir.path());
-    std::env::remove_var("CLAUDE_CONFIG_DIR");
+    let _home = EnvVarGuard::set("HOME", home_dir.path());
+    let _config_dir = EnvVarGuard::remove("CLAUDE_CONFIG_DIR");
 
     let working_dir = home_dir.path().join("workspace/project");
-    prepare_claude_environment_config(&working_dir, &HashMap::new()).unwrap();
+    prepare_claude_environment_config(
+        &working_dir,
+        &working_dir,
+        &HashMap::new(),
+        &[],
+        false,
+        HarnessSupportSkills::Plugin,
+    )
+    .unwrap();
 
     assert!(home_dir.path().join(CLAUDE_JSON_FILE_NAME).exists());
-    assert!(home_dir
-        .path()
-        .join(".claude")
-        .join(CLAUDE_SETTINGS_FILE_NAME)
-        .exists());
-    assert!(!home_dir
-        .path()
-        .join(".claude")
-        .join(CLAUDE_JSON_FILE_NAME)
-        .exists());
-
-    match old_home {
-        Some(home) => std::env::set_var("HOME", home),
-        None => std::env::remove_var("HOME"),
-    }
-    match old_config_dir {
-        Some(dir) => std::env::set_var("CLAUDE_CONFIG_DIR", dir),
-        None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-    }
+    assert!(
+        home_dir
+            .path()
+            .join(".claude")
+            .join(CLAUDE_SETTINGS_FILE_NAME)
+            .exists()
+    );
+    assert!(
+        !home_dir
+            .path()
+            .join(".claude")
+            .join(CLAUDE_JSON_FILE_NAME)
+            .exists()
+    );
 }
 
 #[test]
@@ -706,37 +787,40 @@ fn prepare_claude_environment_config_without_config_dir_uses_home_global_config(
 fn prepare_claude_environment_config_with_config_dir_uses_dir_global_config() {
     let home_dir = TempDir::new().unwrap();
     let claude_config_dir = TempDir::new().unwrap();
-    let old_home = std::env::var_os("HOME");
-    let old_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-    std::env::set_var("HOME", home_dir.path());
-    std::env::set_var("CLAUDE_CONFIG_DIR", claude_config_dir.path());
+    let _home = EnvVarGuard::set("HOME", home_dir.path());
+    let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", claude_config_dir.path());
 
     let working_dir = home_dir.path().join("workspace/project");
-    prepare_claude_environment_config(&working_dir, &HashMap::new()).unwrap();
+    prepare_claude_environment_config(
+        &working_dir,
+        &working_dir,
+        &HashMap::new(),
+        &[],
+        false,
+        HarnessSupportSkills::Plugin,
+    )
+    .unwrap();
 
-    assert!(claude_config_dir
-        .path()
-        .join(CLAUDE_JSON_FILE_NAME)
-        .exists());
-    assert!(claude_config_dir
-        .path()
-        .join(CLAUDE_SETTINGS_FILE_NAME)
-        .exists());
+    assert!(
+        claude_config_dir
+            .path()
+            .join(CLAUDE_JSON_FILE_NAME)
+            .exists()
+    );
+    assert!(
+        claude_config_dir
+            .path()
+            .join(CLAUDE_SETTINGS_FILE_NAME)
+            .exists()
+    );
     assert!(!home_dir.path().join(CLAUDE_JSON_FILE_NAME).exists());
-
-    match old_home {
-        Some(home) => std::env::set_var("HOME", home),
-        None => std::env::remove_var("HOME"),
-    }
-    match old_config_dir {
-        Some(dir) => std::env::set_var("CLAUDE_CONFIG_DIR", dir),
-        None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-    }
 }
+
 #[test]
 #[serial_test::serial]
 fn resolve_suffix_from_resolved_env_vars() {
-    std::env::remove_var(ANTHROPIC_API_KEY_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(ANTHROPIC_API_KEY_ENV) };
     let key = "sk-ant-api03-abcdefghij1234567890ABCDEFGHIJ1234567890abcdefghij1234567890QLWn-dUnuwQ-hIhDiAAA";
     let resolved = HashMap::from([(OsString::from("ANTHROPIC_API_KEY"), OsString::from(key))]);
     let suffix = resolve_anthropic_api_key_suffix(&resolved);
@@ -746,7 +830,8 @@ fn resolve_suffix_from_resolved_env_vars() {
 #[test]
 #[serial_test::serial]
 fn resolve_suffix_returns_none_for_short_key() {
-    std::env::remove_var(ANTHROPIC_API_KEY_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(ANTHROPIC_API_KEY_ENV) };
     let resolved = HashMap::from([(OsString::from("ANTHROPIC_API_KEY"), OsString::from("short"))]);
     assert_eq!(resolve_anthropic_api_key_suffix(&resolved), None);
 }
@@ -754,7 +839,8 @@ fn resolve_suffix_returns_none_for_short_key() {
 #[test]
 #[serial_test::serial]
 fn resolve_suffix_returns_none_when_empty() {
-    std::env::remove_var(ANTHROPIC_API_KEY_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(ANTHROPIC_API_KEY_ENV) };
     assert_eq!(resolve_anthropic_api_key_suffix(&HashMap::new()), None);
 }
 
@@ -767,9 +853,12 @@ fn prepare_local_wake_command_rehydrates_transcript_with_self_managed_listener()
     let working_dir = home_dir.path().join("workspace/project");
     fs::create_dir_all(&working_dir).unwrap();
 
-    std::env::set_var("HOME", home_dir.path());
-    std::env::set_var("CLAUDE_CONFIG_DIR", claude_config_dir.path());
-    std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, bridge_state_root.path());
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("HOME", home_dir.path()) };
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", claude_config_dir.path()) };
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV, bridge_state_root.path()) };
 
     let session_id = Uuid::new_v4();
     let remote = ClaudeWakeRemoteContext {
@@ -815,35 +904,46 @@ fn prepare_local_wake_command_rehydrates_transcript_with_self_managed_listener()
     assert!(command.contains(&format!("{OZ_HARNESS_ENV}={}", shell_quote("claude"))));
     assert!(!command.contains(OZ_MESSAGE_LISTENER_MANAGED_EXTERNALLY_ENV));
     assert!(!command.contains("OZ_PARENT_LISTENER_MANAGED_EXTERNALLY"));
+    // The WARP_ aliases are injected alongside the OZ_ names, so they must be dropped with them.
+    assert!(!command.contains("WARP_MESSAGE_LISTENER_MANAGED_EXTERNALLY"));
+    assert!(!command.contains("WARP_PARENT_LISTENER_MANAGED_EXTERNALLY"));
     assert_eq!(
         fs::read_to_string(&prompt_path).unwrap(),
         "resume prompt\n\nwake prompt"
     );
     assert!(!parent_bridge_hook_output_file(&state_dir).exists());
 
-    let restored_envelope =
-        read_envelope(session_id, &working_dir, claude_config_dir.path()).unwrap();
+    let (restored_envelope, _) =
+        read_envelope_with_diagnostics(session_id, &working_dir, claude_config_dir.path(), false)
+            .unwrap();
     assert_eq!(restored_envelope.cwd, working_dir);
     assert_eq!(
         restored_envelope.entries,
         vec![serde_json::json!({"type": "assistant", "text": "done"})]
     );
-    assert!(claude_config_dir
-        .path()
-        .join(CLAUDE_JSON_FILE_NAME)
-        .exists());
-    assert!(claude_config_dir
-        .path()
-        .join(CLAUDE_SETTINGS_FILE_NAME)
-        .exists());
+    assert!(
+        claude_config_dir
+            .path()
+            .join(CLAUDE_JSON_FILE_NAME)
+            .exists()
+    );
+    assert!(
+        claude_config_dir
+            .path()
+            .join(CLAUDE_SETTINGS_FILE_NAME)
+            .exists()
+    );
 
-    std::env::remove_var("HOME");
-    std::env::remove_var("CLAUDE_CONFIG_DIR");
-    std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var("HOME") };
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") };
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(OZ_MESSAGE_LISTENER_STATE_ROOT_ENV) };
 }
 
 #[tokio::test]
-async fn prime_parent_bridge_for_wake_clears_acked_output_and_surfaces_new_message() {
+async fn prime_parent_bridge_staged_for_self_managed_wake_keeps_message_in_staged() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("session-123");
     ensure_parent_bridge_state_dir(&state_dir).unwrap();
@@ -852,19 +952,10 @@ async fn prime_parent_bridge_for_wake_clears_acked_output_and_surfaces_new_messa
         41,
         "stale-msg",
         "Old direction",
-        "This message should be acknowledged and cleared.",
+        "This message should be returned to staged.",
     );
     write_surfaced_parent_bridge_message(&state_dir, &stale);
-    fs::write(
-        parent_bridge_hook_output_file(&state_dir),
-        serde_json::to_vec(&MessageBridgeHookOutput {
-            additional_context: "stale context".to_string(),
-            remaining_staged_count: 0,
-            surfaced_count: 1,
-        })
-        .unwrap(),
-    )
-    .unwrap();
+    fs::write(parent_bridge_hook_output_file(&state_dir), "stale context").unwrap();
     fs::write(parent_bridge_hook_output_ack_file(&state_dir), "").unwrap();
 
     let wake_message = AgentMessageEventMetadata {
@@ -880,11 +971,6 @@ async fn prime_parent_bridge_for_wake_clears_acked_output_and_surfaces_new_messa
     );
 
     let mut ai_client = MockAIClient::new();
-    ai_client
-        .expect_mark_message_delivered()
-        .with(eq("stale-msg"))
-        .times(1)
-        .returning(|_| Ok(()));
     let expected_message = expected.clone();
     ai_client
         .expect_read_agent_message()
@@ -902,37 +988,32 @@ async fn prime_parent_bridge_for_wake_clears_acked_output_and_surfaces_new_messa
             })
         });
     let hydrator = MessageHydrator::new(Arc::new(ai_client) as Arc<dyn AIClient>);
-    prime_parent_bridge_for_wake(&hydrator, &state_dir, Some(&wake_message))
+    prime_parent_bridge_staged_for_self_managed_wake(&hydrator, &state_dir, Some(&wake_message))
         .await
         .unwrap();
 
     assert_eq!(read_parent_bridge_event_cursor(&state_dir).unwrap(), 42);
+    assert!(!parent_bridge_hook_output_file(&state_dir).exists());
     assert!(!parent_bridge_hook_output_ack_file(&state_dir).exists());
+    assert!(parent_bridge_staged_message_path(&state_dir, 41, "stale-msg").exists());
     assert!(!parent_bridge_surfaced_message_path(&state_dir, 41, "stale-msg").exists());
 
-    let surfaced_path = parent_bridge_surfaced_message_path(&state_dir, 42, "msg-123");
-    assert!(surfaced_path.exists());
-    assert!(!parent_bridge_staged_message_path(&state_dir, 42, "msg-123").exists());
+    let staged_path = parent_bridge_staged_message_path(&state_dir, 42, "msg-123");
+    assert!(staged_path.exists());
+    assert!(!parent_bridge_surfaced_message_path(&state_dir, 42, "msg-123").exists());
 
-    let hook_output: MessageBridgeHookOutput =
-        serde_json::from_slice(&fs::read(parent_bridge_hook_output_file(&state_dir)).unwrap())
-            .unwrap();
-    assert_eq!(hook_output.surfaced_count, 1);
-    assert_eq!(hook_output.remaining_staged_count, 0);
-    assert!(hook_output.additional_context.contains("Please pivot"));
-
-    let surfaced_record: MessageBridgeMessageRecord =
-        serde_json::from_slice(&fs::read(&surfaced_path).unwrap()).unwrap();
-    assert_eq!(surfaced_record.subject, expected.subject);
-    assert_eq!(surfaced_record.body, expected.body);
-    assert_eq!(surfaced_record.occurred_at, wake_message.occurred_at);
+    let staged_record: MessageBridgeMessageRecord =
+        serde_json::from_slice(&fs::read(&staged_path).unwrap()).unwrap();
+    assert_eq!(staged_record.subject, expected.subject);
+    assert_eq!(staged_record.body, expected.body);
+    assert_eq!(staged_record.occurred_at, wake_message.occurred_at);
 }
-
 #[test]
 #[serial_test::serial]
 fn suffix_uses_worker_injected_env_when_present() {
     let worker_key = "sk-ant-api03-WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW-worker-suffix!";
-    std::env::set_var(ANTHROPIC_API_KEY_ENV, worker_key);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(ANTHROPIC_API_KEY_ENV, worker_key) };
     // Even when the resolved map has a different value, the worker env wins.
     let resolved = HashMap::from([(
         OsString::from("ANTHROPIC_API_KEY"),
@@ -943,7 +1024,8 @@ fn suffix_uses_worker_injected_env_when_present() {
     let suffix = resolve_anthropic_api_key_suffix(&resolved);
     let expected = &worker_key[worker_key.len() - 20..];
     assert_eq!(suffix.as_deref(), Some(expected));
-    std::env::remove_var(ANTHROPIC_API_KEY_ENV);
+    // TODO: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var(ANTHROPIC_API_KEY_ENV) };
 }
 
 #[test]
@@ -981,4 +1063,69 @@ fn prepare_claude_settings_merges_existing_settings() {
         claude_settings["skipDangerousModePermissionPrompt"],
         Value::Bool(true)
     );
+}
+
+#[test]
+fn sets_manual_permission_mode_when_settings_file_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    let claude_settings_path = tmp.path().join(".claude/settings.json");
+
+    set_manual_permission_mode_if_unset(&claude_settings_path).unwrap();
+
+    let claude_settings: Value =
+        serde_json::from_slice(&fs::read(claude_settings_path).unwrap()).unwrap();
+    assert_eq!(
+        claude_settings,
+        serde_json::json!({"permissions": {"defaultMode": "default"}})
+    );
+}
+
+#[test]
+fn sets_manual_permission_mode_alongside_existing_settings() {
+    let tmp = TempDir::new().unwrap();
+    let claude_settings_path = tmp.path().join("settings.json");
+    fs::write(
+        &claude_settings_path,
+        r#"{"skipDangerousModePermissionPrompt":true,"permissions":{"allow":["Bash(ls:*)"]}}"#,
+    )
+    .unwrap();
+
+    set_manual_permission_mode_if_unset(&claude_settings_path).unwrap();
+
+    let claude_settings: Value =
+        serde_json::from_slice(&fs::read(claude_settings_path).unwrap()).unwrap();
+    assert_eq!(
+        claude_settings,
+        serde_json::json!({
+            "skipDangerousModePermissionPrompt": true,
+            "permissions": {"allow": ["Bash(ls:*)"], "defaultMode": "default"},
+        })
+    );
+}
+
+#[test]
+fn keeps_a_configured_permission_mode() {
+    let tmp = TempDir::new().unwrap();
+    let claude_settings_path = tmp.path().join("settings.json");
+    let configured = r#"{"permissions":{"defaultMode":"acceptEdits"}}"#;
+    fs::write(&claude_settings_path, configured).unwrap();
+
+    set_manual_permission_mode_if_unset(&claude_settings_path).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(claude_settings_path).unwrap(),
+        configured
+    );
+}
+
+#[test]
+fn leaves_settings_alone_when_permissions_is_not_an_object() {
+    let tmp = TempDir::new().unwrap();
+    let claude_settings_path = tmp.path().join("settings.json");
+    let malformed = r#"{"permissions":"allow-all"}"#;
+    fs::write(&claude_settings_path, malformed).unwrap();
+
+    set_manual_permission_mode_if_unset(&claude_settings_path).unwrap();
+
+    assert_eq!(fs::read_to_string(claude_settings_path).unwrap(), malformed);
 }

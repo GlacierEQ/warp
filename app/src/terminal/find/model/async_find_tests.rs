@@ -7,18 +7,20 @@ use parking_lot::FairMutex;
 use warpui::{App, EntityId};
 
 use super::{
-    is_query_refinement, AbsoluteMatch, AsyncFindConfig, AsyncFindController, AsyncFindStatus,
-    BlockFindResults, FindTaskMessage,
+    AbsoluteMatch, AsyncFindConfig, AsyncFindController, AsyncFindStatus, BlockFindResults,
+    FindTaskMessage, is_query_refinement,
 };
 use crate::terminal::block_list_element::GridType;
 use crate::terminal::find::model::block_list::run_find_on_block_list;
 use crate::terminal::find::model::{FindOptions, TerminalFindModel};
 use crate::terminal::find::{BlockListMatch, RichContentMatchId};
+use crate::terminal::model::TerminalModel;
 use crate::terminal::model::blocks::TotalIndex;
 use crate::terminal::model::grid::grid_handler::AbsolutePoint;
 use crate::terminal::model::index::Point;
 use crate::terminal::model::terminal_model::{BlockIndex, BlockSortDirection};
-use crate::terminal::model::TerminalModel;
+use crate::test_util::assert_eventually;
+use crate::test_util::settings::initialize_settings_for_tests;
 use crate::view_components::find::FindDirection;
 
 /// Helper to create an AbsoluteMatch at a given row with default column span.
@@ -26,6 +28,7 @@ fn make_match(row: u64) -> AbsoluteMatch {
     AbsoluteMatch {
         start: AbsolutePoint { row, col: 0 },
         end: AbsolutePoint { row, col: 5 },
+        is_filtered: false,
     }
 }
 
@@ -37,12 +40,15 @@ fn make_match_at(row: u64, start_col: usize, end_col: usize) -> AbsoluteMatch {
             col: start_col,
         },
         end: AbsolutePoint { row, col: end_col },
+        is_filtered: false,
     }
 }
 
 #[test]
 fn test_async_find_produces_same_results_as_sync_find() {
     App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+
         let mut mock_terminal_model = TerminalModel::mock(None, None);
         mock_terminal_model.simulate_block("foobar", "foo\r\nbar\r\n");
         mock_terminal_model.simulate_block("barbaz", "bar baz\r\n");
@@ -66,8 +72,8 @@ fn test_async_find_produces_same_results_as_sync_find() {
         });
 
         // Run async find using TerminalFindModel.
-        let test_model = app.add_model(|_| {
-            let mut model = TerminalFindModel::new(terminal_model.clone());
+        let test_model = app.add_model(|ctx| {
+            let mut model = TerminalFindModel::new(terminal_model.clone(), ctx);
             if model.async_find_controller.is_none() {
                 model.async_find_controller =
                     Some(AsyncFindController::new(terminal_model.clone()));
@@ -90,20 +96,16 @@ fn test_async_find_produces_same_results_as_sync_find() {
 
         // Wait for async find to complete. The stream-based delivery processes
         // results automatically; we just need to yield to the executor.
-        for _ in 0..100 {
-            let is_complete = test_model.update(&mut app, |model, _ctx| {
+        assert_eventually!(
+            200 => test_model.update(&mut app, |model, _ctx| {
                 model
                     .async_find_controller
                     .as_ref()
                     .map(|c| matches!(c.status(), AsyncFindStatus::Complete))
                     .unwrap_or(false)
-            });
-            if is_complete {
-                break;
-            }
-            // Small delay to let background task and stream delivery run.
-            warpui::r#async::Timer::after(std::time::Duration::from_millis(10)).await;
-        }
+            }),
+            "Async find should complete"
+        );
 
         let (status, async_count) = test_model.update(&mut app, |model, _ctx| {
             let c = model.async_find_controller.as_ref().unwrap();
@@ -170,14 +172,16 @@ fn test_async_find_produces_same_results_as_sync_find() {
 #[test]
 fn test_async_find_cancellation() {
     App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+
         let mut mock_terminal_model = TerminalModel::mock(None, None);
         // Create some blocks with content.
         mock_terminal_model.simulate_block("cmd1", "line1\r\nline2\r\n");
         mock_terminal_model.simulate_block("cmd2", "line3\r\nline4\r\n");
 
         let terminal_model = Arc::new(FairMutex::new(mock_terminal_model));
-        let test_model = app.add_model(|_| {
-            let mut model = TerminalFindModel::new(terminal_model.clone());
+        let test_model = app.add_model(|ctx| {
+            let mut model = TerminalFindModel::new(terminal_model.clone(), ctx);
             if model.async_find_controller.is_none() {
                 model.async_find_controller =
                     Some(AsyncFindController::new(terminal_model.clone()));
@@ -250,11 +254,13 @@ fn test_async_find_cancellation() {
 #[test]
 fn test_message_processing_updates_state() {
     App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+
         let mock_terminal_model = TerminalModel::mock(None, None);
         let terminal_model = Arc::new(FairMutex::new(mock_terminal_model));
 
-        let test_model = app.add_model(|_| {
-            let mut model = TerminalFindModel::new(terminal_model.clone());
+        let test_model = app.add_model(|ctx| {
+            let mut model = TerminalFindModel::new(terminal_model.clone(), ctx);
             let mut controller = AsyncFindController::new(terminal_model);
             // Manually set up state as if a find is in progress.
             controller.set_test_status(AsyncFindStatus::Scanning);
@@ -500,9 +506,11 @@ fn test_block_find_results_remove_block() {
     assert_eq!(results.total_match_count(), 1);
 
     // Block 1 should still have its matches.
-    assert!(results
-        .terminal_matches
-        .contains_key(&(BlockIndex(1), GridType::Output)));
+    assert!(
+        results
+            .terminal_matches
+            .contains_key(&(BlockIndex(1), GridType::Output))
+    );
 }
 
 #[test]
@@ -651,6 +659,8 @@ fn test_update_dirty_matches_clear_range() {
 
 fn assert_async_focused_order_matches_sync(block_sort_direction: BlockSortDirection) {
     App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+
         let mut mock_terminal_model = TerminalModel::mock(None, None);
         mock_terminal_model.simulate_block(
             "ordtok command old ordtok",
@@ -690,8 +700,8 @@ fn assert_async_focused_order_matches_sync(block_sort_direction: BlockSortDirect
             .collect::<Vec<_>>()
         });
 
-        let test_model = app.add_model(|_| {
-            let mut model = TerminalFindModel::new(terminal_model.clone());
+        let test_model = app.add_model(|ctx| {
+            let mut model = TerminalFindModel::new(terminal_model.clone(), ctx);
             if model.async_find_controller.is_none() {
                 model.async_find_controller =
                     Some(AsyncFindController::new(terminal_model.clone()));
@@ -707,19 +717,16 @@ fn assert_async_focused_order_matches_sync(block_sort_direction: BlockSortDirect
                 .start_find(&find_options, block_sort_direction, ctx);
         });
 
-        for _ in 0..100 {
-            let is_complete = test_model.update(&mut app, |model, _ctx| {
+        assert_eventually!(
+            200 => test_model.update(&mut app, |model, _ctx| {
                 model
                     .async_find_controller
                     .as_ref()
                     .map(|c| matches!(c.status(), AsyncFindStatus::Complete))
                     .unwrap_or(false)
-            });
-            if is_complete {
-                break;
-            }
-            warpui::r#async::Timer::after(std::time::Duration::from_millis(10)).await;
-        }
+            }),
+            "Async find should complete."
+        );
 
         let (status, async_match_count) = test_model.update(&mut app, |model, _ctx| {
             let controller = model

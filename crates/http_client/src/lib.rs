@@ -1,5 +1,8 @@
+pub mod iap;
+
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, future};
 
@@ -17,8 +20,11 @@ use reqwest_eventsource::RequestBuilderExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use warp_core::channel::{Channel, ChannelState};
+use warp_core::execution_mode;
 use warp_core::operating_system_info::OperatingSystemInfo;
-use warp_core::{execution_mode, report_error};
+use warp_errors::report_error;
+
+use crate::iap::IapTokenProvider;
 
 pub mod headers {
     /// Custom Warp header indicating the version of the Warp app.
@@ -40,6 +46,12 @@ pub mod headers {
     /// Custom Warp header indicating the client role. We don't use the User-Agent header
     /// because it can't be set from WASM.
     pub(crate) const WARP_CLIENT_ID: &str = "X-Warp-Client-ID";
+
+    /// Custom Warp header carrying the client's current OTEL span context in W3C
+    /// `traceparent` wire format. It is deliberately distinct from the standard
+    /// `traceparent` header so the server links its request span to the client
+    /// span rather than reparenting the server span under the client trace.
+    pub(crate) const TRACE_LINK_HEADER: &str = "X-Warp-Traceparent";
 }
 
 /// The environment variable containing extra HTTP headers to attach to requests.
@@ -52,6 +64,9 @@ const EXTRA_HTTP_HEADERS_ENV_VAR: &str = "WARP_EXTRA_HTTP_HEADERS";
 /// run outside of a Tokio context.
 pub struct Client {
     wrapped: reqwest::Client,
+    include_warp_headers: bool,
+    #[cfg(target_family = "wasm")]
+    omit_credentials: bool,
 
     /// A callback that is executed before every request is sent with a cloned
     /// version of the outbound request.  If for some reason the request cannot be
@@ -60,6 +75,11 @@ pub struct Client {
 
     /// A callback that is executed on after each response is received.
     after_response_received: Option<ResponseHookFn>,
+
+    /// If set, provides IAP bearer tokens to attach as `Proxy-Authorization`
+    /// headers on outbound requests to the Warp staging server. Wired in by
+    /// the app layer on IAP-enabled builds (staging).
+    iap_token_provider: Option<Arc<dyn IapTokenProvider>>,
 }
 
 /// Type for 'hook' functions to be executed prior to sending a request. A reference to the
@@ -138,6 +158,17 @@ impl Client {
         Self::from_client_builder(builder).expect("should not fail to create client")
     }
 
+    /// Creates a pooled client without automatic Warp headers, IAP tokens, or browser credentials.
+    pub fn new_external() -> Self {
+        let mut client = Self::new();
+        client.include_warp_headers = false;
+        #[cfg(target_family = "wasm")]
+        {
+            client.omit_credentials = true;
+        }
+        client
+    }
+
     #[cfg(feature = "test-util")]
     pub fn new_for_test() -> Self {
         let client_builder = reqwest::ClientBuilder::new()
@@ -150,11 +181,27 @@ impl Client {
         Self::from_client_builder(client_builder).expect("should not fail to create client")
     }
 
+    /// Creates an external client without loading certificates or using proxies.
+    #[cfg(feature = "test-util")]
+    pub fn new_external_for_test() -> Self {
+        let mut client = Self::new_for_test();
+        client.include_warp_headers = false;
+        #[cfg(target_family = "wasm")]
+        {
+            client.omit_credentials = true;
+        }
+        client
+    }
+
     pub fn from_client_builder(client_builder: reqwest::ClientBuilder) -> reqwest::Result<Self> {
         client_builder.build().map(|client| Self {
             wrapped: client,
+            include_warp_headers: true,
+            #[cfg(target_family = "wasm")]
+            omit_credentials: false,
             before_request_sent: None,
             after_response_received: None,
+            iap_token_provider: None,
         })
     }
 
@@ -166,11 +213,22 @@ impl Client {
         self.after_response_received = Some(hook_fn);
     }
 
+    pub fn set_iap_token_provider(&mut self, provider: Arc<dyn IapTokenProvider>) {
+        self.iap_token_provider = Some(provider);
+    }
+
     fn builder(
         &self,
         wrapped: reqwest::RequestBuilder,
         include_warp_headers: bool,
+        iap_headers: Vec<(&'static str, String)>,
     ) -> RequestBuilder<'_> {
+        #[cfg(target_family = "wasm")]
+        let wrapped = if self.omit_credentials {
+            wrapped.fetch_credentials_omit()
+        } else {
+            wrapped
+        };
         let mut builder = RequestBuilder {
             wrapped,
             client: self,
@@ -178,46 +236,58 @@ impl Client {
             prevent_sleep_reason: None,
         };
 
-        if include_warp_headers {
+        if include_warp_headers && self.include_warp_headers {
             builder = Self::add_warp_http_headers(builder);
+        }
+
+        for (name, value) in iap_headers {
+            builder = builder.header(name, value);
         }
 
         builder
     }
 
     pub fn get<U: IntoUrl + Clone>(&self, url: U) -> RequestBuilder<'_> {
-        self.builder(
-            self.wrapped.get(url.clone()),
-            Self::include_warp_http_headers(url),
-        )
+        let include_warp_headers = Self::include_warp_http_headers(url.clone());
+        let iap_headers = self.iap_headers_for(url.clone());
+        self.builder(self.wrapped.get(url), include_warp_headers, iap_headers)
     }
 
     pub fn post<U: IntoUrl + Clone>(&self, url: U) -> RequestBuilder<'_> {
-        self.builder(
-            self.wrapped.post(url.clone()),
-            Self::include_warp_http_headers(url),
-        )
+        let include_warp_headers = Self::include_warp_http_headers(url.clone());
+        let iap_headers = self.iap_headers_for(url.clone());
+        self.builder(self.wrapped.post(url), include_warp_headers, iap_headers)
     }
 
     pub fn put<U: IntoUrl + Clone>(&self, url: U) -> RequestBuilder<'_> {
-        self.builder(
-            self.wrapped.put(url.clone()),
-            Self::include_warp_http_headers(url),
-        )
+        let include_warp_headers = Self::include_warp_http_headers(url.clone());
+        let iap_headers = self.iap_headers_for(url.clone());
+        self.builder(self.wrapped.put(url), include_warp_headers, iap_headers)
     }
 
     pub fn patch<U: IntoUrl + Clone>(&self, url: U) -> RequestBuilder<'_> {
-        self.builder(
-            self.wrapped.patch(url.clone()),
-            Self::include_warp_http_headers(url),
-        )
+        let include_warp_headers = Self::include_warp_http_headers(url.clone());
+        let iap_headers = self.iap_headers_for(url.clone());
+        self.builder(self.wrapped.patch(url), include_warp_headers, iap_headers)
     }
 
     pub fn delete<U: IntoUrl + Clone>(&self, url: U) -> RequestBuilder<'_> {
-        self.builder(
-            self.wrapped.delete(url.clone()),
-            Self::include_warp_http_headers(url),
-        )
+        let include_warp_headers = Self::include_warp_http_headers(url.clone());
+        let iap_headers = self.iap_headers_for(url.clone());
+        self.builder(self.wrapped.delete(url), include_warp_headers, iap_headers)
+    }
+
+    /// Returns IAP headers, with credentials scoped to Warp server origins.
+    fn iap_headers_for<U: IntoUrl>(&self, url: U) -> Vec<(&'static str, String)> {
+        let Some(provider) = self.iap_token_provider.as_ref() else {
+            return Vec::new();
+        };
+        let token = if url.into_url().is_ok_and(|url| is_warp_server_origin(&url)) {
+            provider.cached_token()
+        } else {
+            None
+        };
+        iap::headers(token, provider.routing_opt_in_enabled())
     }
 
     /// Helper method to determine if the request should include warp-specific headers. The only case
@@ -318,10 +388,22 @@ impl Client {
             }
         }
 
+        // Forward the current trace context so the server can attach a span link
+        // back to this client (cloud-agent) span. Only present when a valid OTEL
+        // span context exists; omitted otherwise (e.g. non-cloud-agent or wasm).
+        if let Some(trace_link) = current_trace_link_header() {
+            builder = builder.header(headers::TRACE_LINK_HEADER, trace_link);
+        }
+
         builder
     }
 
     pub async fn execute(&self, request: Request) -> reqwest::Result<Response> {
+        self.execute_inner(request).await
+    }
+
+    /// Core request execution logic shared by all platforms.
+    async fn execute_inner(&self, request: Request) -> reqwest::Result<Response> {
         let Request {
             wrapped: request,
             serialized_payload,
@@ -352,6 +434,49 @@ impl Client {
 
         Ok(Response(result))
     }
+}
+
+/// Whether `url` has the origin of the Warp server or its RTC endpoint.
+pub fn is_warp_server_origin(url: &reqwest::Url) -> bool {
+    [
+        ChannelState::server_root_url(),
+        ChannelState::rtc_http_url(),
+    ]
+    .iter()
+    .filter_map(|candidate| reqwest::Url::parse(candidate.as_ref()).ok())
+    .any(|candidate| candidate.origin() == url.origin())
+}
+
+/// Returns the current OTEL span context formatted as a W3C `traceparent` value
+/// (`00-<trace-id>-<span-id>-<flags>`) for the [`headers::TRACE_LINK_HEADER`]
+/// header, or `None` when there is no valid active span context.
+///
+/// A valid span context only exists in processes where the OpenTelemetry
+/// subscriber is installed — i.e. cloud-agent processes (see
+/// `app/src/tracing/native.rs`). Everywhere else, and on wasm, this returns
+/// `None` so the header is omitted rather than sent empty or malformed.
+#[cfg(not(target_family = "wasm"))]
+fn current_trace_link_header() -> Option<String> {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span_context = span.span_context();
+    if !span_context.is_valid() {
+        return None;
+    }
+    Some(format!(
+        "00-{}-{}-{:02x}",
+        span_context.trace_id(),
+        span_context.span_id(),
+        span_context.trace_flags().to_u8(),
+    ))
+}
+
+#[cfg(target_family = "wasm")]
+fn current_trace_link_header() -> Option<String> {
+    None
 }
 
 impl<'a> RequestBuilder<'a> {
@@ -409,10 +534,10 @@ impl<'a> RequestBuilder<'a> {
     /// Sends the request to the endpoint, which is assumed to be a streaming server-sent-events
     /// endpoint, and returns a corresponding `EventSource`.
     pub fn eventsource(self) -> EventSourceStream {
+        let prevent_sleep_reason = self.prevent_sleep_reason;
         cfg_if::cfg_if! {
             if #[cfg(target_family = "wasm")] {
-                let mut stream = self
-                    .wrapped
+                let mut stream = self.wrapped
                     .eventsource()
                     .expect("Request type for SSE endpoint must be cloneable.");
 
@@ -432,8 +557,7 @@ impl<'a> RequestBuilder<'a> {
                     }
                 };
             } else {
-                let mut stream = self
-                    .wrapped
+                let mut stream = self.wrapped
                     .eventsource()
                     .expect("Request type for SSE endpoint must be cloneable.");
 
@@ -465,7 +589,7 @@ impl<'a> RequestBuilder<'a> {
         // Wrap the stream in one that holds onto a prevent_sleep guard, if one is required here.
         let stream = prevent_sleep::Stream::wrap(
             stream,
-            self.prevent_sleep_reason.map(prevent_sleep::prevent_sleep),
+            prevent_sleep_reason.map(prevent_sleep::prevent_sleep),
         );
 
         cfg_if::cfg_if! {
@@ -692,18 +816,20 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Client {
     type Future = Pin<Box<dyn Future<Output = Result<oauth2::HttpResponse, Self::Error>> + 'c>>;
     #[cfg(not(target_arch = "wasm32"))]
     type Future =
-        Pin<Box<dyn Future<Output = Result<oauth2::HttpResponse, Self::Error>> + Send + Sync + 'c>>;
+        Pin<Box<dyn Future<Output = Result<oauth2::HttpResponse, Self::Error>> + Send + 'c>>;
 
     fn call(&'c self, request: oauth2::HttpRequest) -> Self::Future {
         Box::pin(async move {
-            let include_warp_headers = Self::include_warp_http_headers(request.uri().to_string());
+            let uri = request.uri().to_string();
+            let include_warp_headers = Self::include_warp_http_headers(uri.clone());
+            let iap_headers = self.iap_headers_for(uri);
             let builder = reqwest::RequestBuilder::from_parts(
                 self.wrapped.clone(),
                 request.try_into().map_err(Box::new)?,
             );
 
             let response = self
-                .builder(builder, include_warp_headers)
+                .builder(builder, include_warp_headers, iap_headers)
                 .send()
                 .await
                 .map_err(Box::new)?;
@@ -726,3 +852,31 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Client {
         })
     }
 }
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn server_and_rtc_origins_match() {
+        // Derive the expected origins from `ChannelState` so the assertion holds
+        // regardless of which channel config the test build resolves to.
+        let server = reqwest::Url::parse(ChannelState::server_root_url().as_ref()).unwrap();
+        assert!(is_warp_server_origin(&server.join("/graphql/v2").unwrap()));
+
+        let rtc = reqwest::Url::parse(ChannelState::rtc_http_url().as_ref()).unwrap();
+        assert!(is_warp_server_origin(
+            &rtc.join("/api/v1/agent/events/stream").unwrap()
+        ));
+    }
+
+    #[test]
+    fn third_party_origin_does_not_match() {
+        let url = reqwest::Url::parse("https://evil.example.com/graphql/v2").unwrap();
+        assert!(!is_warp_server_origin(&url));
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "lib_tests.rs"]
+mod tests;
